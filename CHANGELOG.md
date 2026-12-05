@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **`imsg watch` no longer inherits the probe's tight SSH keepalives.**
+  ServerAliveInterval=2 / CountMax=2 stay on the probe and its
+  ControlMaster so a dead mux still dies in about 6s. The long-running
+  watch uses 15/4 and ControlPath=none, so a short Wi-Fi blip does not
+  kill it with the mux. Probe lock/result files live under
+  `$XDG_RUNTIME_DIR` or `$HOME/.cache/blip` (0700, symlinks refused);
+  the /tmp fallback is gone.
+
 - **SSH probe no longer hangs on a dead ControlMaster.** When the Mac
   drops off the network, `ConnectTimeout` does not apply to an existing
   mux socket, so `imsg` probes stacked and Blip stayed stuck. The shim
