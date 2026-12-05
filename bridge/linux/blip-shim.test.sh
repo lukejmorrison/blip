@@ -179,4 +179,85 @@ pass "recovered with pong in ${RUN_ELAPSED}s"
 # listener. The required contract is covered by A–C.
 echo "SKIP D: real ControlMaster SIGSTOP case left open (flake)"
 
+echo "======= E. tight keepalive on the probe, gentler on watch ======="
+mkdir -p "$WORKDIR/bin-record"
+: > "$WORKDIR/ssh-argv.log"
+cat > "$WORKDIR/bin-record/ssh" <<'REC'
+#!/usr/bin/env bash
+set -euo pipefail
+log="${BLIP_TEST_SSH_LOG:-/dev/null}"
+# One line per invocation: space-joined argv, no secrets beyond flags.
+printf '%s\n' "$*" >> "$log"
+for i in "$@"; do
+  if [[ "$i" == -G ]]; then
+    exec /usr/bin/ssh "$@"
+  fi
+done
+for i in "$@"; do
+  if [[ "$i" == -O ]]; then
+    exit 255
+  fi
+done
+echo pong
+exit 0
+REC
+chmod +x "$WORKDIR/bin-record/ssh"
+export PATH="$WORKDIR/bin-record:$PATH"
+export BLIP_TEST_SSH_LOG="$WORKDIR/ssh-argv.log"
+unset BLIP_TEST_HANG BLIP_TEST_UNREACHABLE
+: > "$WORKDIR/ssh-argv.log"
+run_imsg ping
+[[ "$RUN_EC" == "0" ]] || fail "record ping failed: $RUN_EC"
+# Probe is the first non -G/-O invocation: must use tight keepalives.
+probe_line=$(awk 'BEGIN{seen=0} /\-G/ || / -O / || /^-O$/ {next} {print; exit}' "$WORKDIR/ssh-argv.log")
+[[ -n "$probe_line" ]] || fail "no probe ssh argv recorded"
+echo "probe argv: $probe_line"
+[[ "$probe_line" == *"ServerAliveInterval=2"* ]] || fail "probe missing ServerAliveInterval=2"
+[[ "$probe_line" == *"ServerAliveCountMax=2"* ]] || fail "probe missing ServerAliveCountMax=2"
+
+: > "$WORKDIR/ssh-argv.log"
+run_imsg watch
+[[ "$RUN_EC" == "0" ]] || fail "record watch failed: $RUN_EC"
+# The watch exec is the last non -G/-O invocation (after the probe).
+watch_line=$(awk '/\-G/ || / -O / {next} {line=$0} END{print line}' "$WORKDIR/ssh-argv.log")
+echo "watch argv: $watch_line"
+[[ -n "$watch_line" ]] || fail "no watch ssh argv recorded"
+[[ "$watch_line" == *"ServerAliveInterval=15"* ]] || fail "watch should use ServerAliveInterval=15, got: $watch_line"
+[[ "$watch_line" == *"ServerAliveCountMax=4"* ]] || fail "watch should use ServerAliveCountMax=4, got: $watch_line"
+[[ "$watch_line" != *"ServerAliveInterval=2"* ]] || fail "watch must not use ServerAliveInterval=2"
+# Watch must not ride the tight ControlMaster (a 6s blip would kill it).
+if [[ "$watch_line" == *"cm-blip-"* ]]; then
+  fail "watch must not use the cm-blip ControlPath (would inherit the master's 2/2 keepalive)"
+fi
+pass "probe uses 2/2 keepalives; watch uses 15/4 and does not ride the mux"
+
+echo "======= F. lock dir is not /tmp and refuses a symlink ======="
+# Existing tests use XDG_RUNTIME_DIR in WORKDIR; this subtest uses $HOME/.cache/blip.
+HOME_ORIG="$HOME"
+lock_home="$WORKDIR/lockhome"
+mkdir -p "$lock_home/.cache"
+export HOME="$lock_home"
+unset XDG_RUNTIME_DIR || true
+unset TMPDIR || true
+run_imsg ping
+[[ "$RUN_EC" == "0" ]] || fail "cache-dir ping failed: $RUN_EC $(cat "$WORKDIR/imsg.err")"
+if [[ -e /tmp/blip-probe.$UID.lock || -e /tmp/blip-probe.$UID.result ]]; then
+  fail "lock/result files were created in /tmp"
+fi
+[[ -d "$lock_home/.cache/blip" ]] || fail "expected $lock_home/.cache/blip to be created"
+# Refuse a symlinked lock dir.
+rm -rf "$lock_home/.cache/blip"
+ln -s "$WORKDIR/evil-lock" "$lock_home/.cache/blip"
+mkdir -p "$WORKDIR/evil-lock"
+set +e
+timeout -s KILL 10 "$WORKDIR/imsg" ping >"$WORKDIR/f-sym.out" 2>"$WORKDIR/f-sym.err"
+sym_ec=$?
+set -e
+echo "symlink lock dir exit=$sym_ec err=$(tr '\n' ' ' < "$WORKDIR/f-sym.err")"
+[[ "$sym_ec" != "0" ]] || fail "shim accepted a symlink lock dir"
+# Restore HOME/XDG for cleanup.
+export XDG_RUNTIME_DIR="$WORKDIR/run"
+export HOME="${HOME_ORIG:-$HOME}"
+pass "lock uses ~/.cache/blip when XDG_RUNTIME_DIR is unset; symlink is refused"
+
 echo "All required checks passed."
