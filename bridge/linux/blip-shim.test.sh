@@ -260,4 +260,50 @@ export XDG_RUNTIME_DIR="$WORKDIR/run"
 export HOME="${HOME_ORIG:-$HOME}"
 pass "lock uses ~/.cache/blip when XDG_RUNTIME_DIR is unset; symlink is refused"
 
+echo "======= G. no-key watch also sets ControlPath=none ======="
+# Point key at a missing file so the shim takes the no-key branch.
+printf 'host=blip-test-host.invalid\nkey=%s/missing-key\n' "$WORKDIR" > "$WORKDIR/bridge.conf.nokey"
+export BLIP_BRIDGE_CONF="$WORKDIR/bridge.conf.nokey"
+: > "$WORKDIR/ssh-argv.log"
+run_imsg watch
+export BLIP_BRIDGE_CONF="$WORKDIR/bridge.conf"
+[[ "$RUN_EC" == "0" ]] || fail "no-key watch failed: $RUN_EC $(tr '\n' ' ' < "$WORKDIR/imsg.err")"
+nokey_watch=$(awk '/\-G/ || / -O / {next} {line=$0} END{print line}' "$WORKDIR/ssh-argv.log")
+echo "no-key watch argv: $nokey_watch"
+[[ -n "$nokey_watch" ]] || fail "no no-key watch ssh argv recorded"
+[[ "$nokey_watch" == *"ControlPath=none"* ]] || fail "no-key watch missing ControlPath=none, got: $nokey_watch"
+[[ "$nokey_watch" == *"ServerAliveInterval=15"* ]] || fail "no-key watch missing ServerAliveInterval=15"
+[[ "$nokey_watch" == *"ServerAliveCountMax=4"* ]] || fail "no-key watch missing ServerAliveCountMax=4"
+if [[ "$nokey_watch" == *"cm-blip-"* ]]; then
+  fail "no-key watch must not use the cm-blip ControlPath"
+fi
+pass "no-key watch uses ControlPath=none and 15/4 keepalives"
+
+echo "======= H. first-run lock dir creation is race-safe ======="
+HOME_ORIG="${HOME_ORIG:-$HOME}"
+race_home="$WORKDIR/racehome"
+mkdir -p "$race_home"
+export HOME="$race_home"
+unset XDG_RUNTIME_DIR || true
+unset TMPDIR || true
+set +e
+timeout -s KILL 10 "$WORKDIR/imsg" ping >"$WORKDIR/h1.out" 2>"$WORKDIR/h1.err" &
+h1=$!
+timeout -s KILL 10 "$WORKDIR/imsg" ping >"$WORKDIR/h2.out" 2>"$WORKDIR/h2.err" &
+h2=$!
+timeout -s KILL 10 "$WORKDIR/imsg" ping >"$WORKDIR/h3.out" 2>"$WORKDIR/h3.err" &
+h3=$!
+wait "$h1"; e1=$?
+wait "$h2"; e2=$?
+wait "$h3"; e3=$?
+set -e
+echo "first-run race exits=$e1,$e2,$e3"
+[[ "$e1" == "0" && "$e2" == "0" && "$e3" == "0" ]] || fail "concurrent first-run pings failed: $e1,$e2,$e3 err=$(tr '\n' ' ' < "$WORKDIR/h1.err") | $(tr '\n' ' ' < "$WORKDIR/h2.err") | $(tr '\n' ' ' < "$WORKDIR/h3.err")"
+[[ -d "$race_home/.cache/blip" ]] || fail "expected $race_home/.cache/blip"
+mode=$(stat -c '%a' "$race_home/.cache/blip")
+[[ "$mode" == "700" ]] || fail "expected ~/.cache/blip mode 700, got $mode"
+export XDG_RUNTIME_DIR="$WORKDIR/run"
+export HOME="$HOME_ORIG"
+pass "concurrent first-run creates ~/.cache/blip 0700 without failing"
+
 echo "All required checks passed."
