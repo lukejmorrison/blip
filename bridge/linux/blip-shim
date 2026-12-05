@@ -16,6 +16,11 @@
 #
 # The connectivity probe MUST be `ssh -n`: a bare probe eats stdin and
 # silently empties `imsg-send --file-stdin` payloads (learned the hard way).
+#
+# A live ControlMaster whose TCP path has died (Mac off the tailnet) does not
+# honour ConnectTimeout: clients stack on the unix mux and hang. The probe
+# therefore has a hard kill deadline, a single-flight lock, keepalives on the
+# master, and it drops the mux when the check fails.
 set -euo pipefail
 
 CONF="${BLIP_BRIDGE_CONF:-$HOME/.config/blip/bridge.conf}"
@@ -56,23 +61,117 @@ case "$tool" in
   *) echo "blip-shim: unknown tool name '$tool' (install as imsg, imsg-send, or contacts)" >&2; exit 64 ;;
 esac
 
+# Keepalives and ConnectTimeout sit on the base argv so a ControlPersist
+# master inherits them. ConnectTimeout alone does not save a dead mux.
 # With the dedicated key (blip-setup enrolls it as restrict,command=blip-dispatch)
 # the Mac side can ONLY run the bridge tools, so the remote command is bare and
 # the probe is dispatch's "ping". The key gets its own ControlMaster socket:
 # sharing the general key's master would silently bypass the forced command.
+ssh_bin=ssh
 if [[ -r "$key" ]]; then
-  ssh=(ssh -i "$key" -o IdentitiesOnly=yes -o ControlMaster=auto
-       -o "ControlPath=$HOME/.ssh/cm-blip-%r@%h:%p" -o ControlPersist=10m)
+  ssh=("$ssh_bin" -i "$key" -o IdentitiesOnly=yes
+       -o BatchMode=yes -o ConnectTimeout=5
+       -o ServerAliveInterval=2 -o ServerAliveCountMax=2
+       -o ControlMaster=auto
+       -o "ControlPath=$HOME/.ssh/cm-blip-%r@%h:%p"
+       -o ControlPersist=10m)
   probe="ping"; remote="$tool ${*@Q}"
 else
-  ssh=(ssh)
+  ssh=("$ssh_bin" -o BatchMode=yes -o ConnectTimeout=5
+       -o ServerAliveInterval=2 -o ServerAliveCountMax=2)
   probe="true"; remote="PATH=/opt/homebrew/bin:/usr/local/bin:\$PATH $python $remote_bin/$tool ${*@Q}"
 fi
-if ! err="$("${ssh[@]}" -n -o ConnectTimeout=5 -o BatchMode=yes -- "$host" "$probe" 2>&1 >/dev/null)"; then
-  # keep the exit code (69 → Blip greys out) but say why: auth, host key, dispatch refusal…
-  echo "$tool: $host unreachable — the iMessage bridge is offline.${err:+ ($(printf '%s' "$err" | tail -n1))}" >&2
+
+PROBE_TIMEOUT=8
+RESULT_TTL=3
+
+control_socket() {
+  # -n -G only prints config; it must not touch a mux or allocate a tty.
+  "${ssh[@]}" -n -G -- "$host" 2>/dev/null | awk '/^controlpath /{print $2; exit}'
+}
+
+drop_mux() {
+  local sock
+  sock="$(control_socket || true)"
+  # Unlink first: a stale unix socket that is not a live master makes
+  # `ssh -O exit` fail and would otherwise leave the file behind.
+  if [[ -n "$sock" && -e "$sock" ]]; then
+    rm -f "$sock"
+    timeout -s KILL 1 "${ssh[@]}" -n -O exit -- "$host" >/dev/null 2>&1 || true
+    rm -f "$sock"
+  fi
+}
+
+offline() {
+  local why=${1-}
+  echo "$tool: $host unreachable — the iMessage bridge is offline.${why:+ ($why)}" >&2
   exit 69   # EX_UNAVAILABLE (Blip greys out on this code)
+}
+
+lock_dir="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+lock_file="$lock_dir/blip-probe.$UID.lock"
+result_file="$lock_dir/blip-probe.$UID.result"
+# exec redirect can fail if the dir is missing; fall back to /tmp.
+if ! exec 9>"$lock_file"; then
+  lock_dir="${TMPDIR:-/tmp}"
+  lock_file="$lock_dir/blip-probe.$UID.lock"
+  result_file="$lock_dir/blip-probe.$UID.result"
+  exec 9>"$lock_file"
 fi
+waited=0
+if ! flock -n 9; then
+  waited=1
+  if ! flock -w 9 9; then
+    offline "probe already in flight"
+  fi
+fi
+
+reuse_probe() {
+  local ts code now
+  [[ -r "$result_file" ]] || return 1
+  read -r ts code < "$result_file" || return 1
+  [[ "$ts" =~ ^[0-9]+$ && "$code" =~ ^[0-9]+$ ]] || return 1
+  now=$(date +%s)
+  (( now - ts <= RESULT_TTL )) || return 1
+  if [[ "$code" != 0 ]]; then
+    offline "probe already in flight"
+  fi
+  return 0
+}
+
+write_result() {
+  printf '%s %s\n' "$(date +%s)" "$1" > "$result_file"
+}
+
+# Only waiters reuse a just-finished probe (so concurrent polls do not
+# stack ssh). A fresh caller always probes, so recovery is not delayed.
+if [[ "$waited" -eq 1 ]] && reuse_probe; then
+  :
+else
+  sock="$(control_socket || true)"
+  if [[ -n "$sock" && -S "$sock" ]]; then
+    if ! timeout -s KILL 2 "${ssh[@]}" -n -O check -- "$host" >/dev/null 2>&1; then
+      drop_mux
+    fi
+  fi
+
+  set +e
+  err="$(timeout -s KILL "$PROBE_TIMEOUT" "${ssh[@]}" -n -- "$host" "$probe" 2>&1 >/dev/null)"
+  probe_ec=$?
+  set -e
+  if [[ "$probe_ec" -ne 0 ]]; then
+    drop_mux
+    write_result 69
+    # keep the exit code (69 → Blip greys out) but say why: auth, host key, dispatch refusal…
+    why=$(printf '%s' "$err" | tail -n1)
+    offline "$why"
+  fi
+  write_result 0
+fi
+
+# Release the probe lock before exec'ing a long-running command (imsg watch).
+flock -u 9 || true
+exec 9>&-
 
 # ${*@Q} quotes each argument for the remote side (dispatch shlex-splits it
 # exactly like a shell): apostrophes, spaces, leading dashes survive intact.

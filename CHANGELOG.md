@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **SSH probe no longer hangs on a dead ControlMaster.** When the Mac
+  drops off the network, `ConnectTimeout` does not apply to an existing
+  mux socket, so `imsg` probes stacked and Blip stayed stuck. The shim
+  now hard-kills the probe after 8s, runs at most one check at a time,
+  puts SSH keepalives on the master, and drops the mux on failure so
+  Blip shows offline within about 10 seconds and recovers when the Mac
+  returns.
+
 ## 2.1.6 — 2026-09-01
 
 - **Duplicate toasts fixed.** The bridge now emits each message's ROWID and
