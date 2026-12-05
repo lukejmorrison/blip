@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Keel nits on the watch/lock follow-up.** The no-key `ssh_watch`
+  branch now sets `ControlPath=none`. `choose_lock_dir` uses
+  `mkdir -p -m 0700` so a first-run race cannot fail. A comment
+  notes that exit 78 (EX_CONFIG) is shown as an error, not grey
+  (grey is 69).
+
 - **`imsg watch` no longer inherits the probe's tight SSH keepalives.**
   ServerAliveInterval=2 / CountMax=2 stay on the probe and its
   ControlMaster so a dead mux still dies in about 6s. The long-running

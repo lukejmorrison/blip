@@ -46,7 +46,7 @@ fi
 host="${BLIP_MAC_HOST:-$host}"
 if [[ -z "$host" ]]; then
   echo "blip: no Mac configured — run blip-setup (or set host= in $CONF)" >&2
-  exit 78   # EX_CONFIG
+  exit 78   # EX_CONFIG — Blip shows this as an error, not grey (grey is 69)
 fi
 if ! [[ "$host" =~ ^([A-Za-z0-9._-]+@)?[A-Za-z0-9._:-]+$ ]]; then
   echo "blip: refusing host '$host' — expected [user@]hostname" >&2; exit 78
@@ -87,7 +87,8 @@ else
   ssh_probe=("$ssh_bin" -o BatchMode=yes -o ConnectTimeout=5
        -o ServerAliveInterval=2 -o ServerAliveCountMax=2)
   ssh_watch=("$ssh_bin" -o BatchMode=yes -o ConnectTimeout=5
-       -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+       -o ServerAliveInterval=15 -o ServerAliveCountMax=4
+       -o ControlPath=none)
   probe="true"; remote="PATH=/opt/homebrew/bin:/usr/local/bin:\$PATH $python $remote_bin/$tool ${*@Q}"
 fi
 
@@ -140,16 +141,17 @@ choose_lock_dir() {
     echo "blip: refusing symlink in lock path $d" >&2
     exit 78
   fi
-  if [[ ! -d "$cache" ]]; then
-    mkdir -m 0700 "$cache"
-  fi
+  # mkdir -p is race-safe if another process creates the dir first.
+  # -m with -p only applies to the deepest component (SC2174), so
+  # chmod 0700 the blip dir afterwards.
+  # shellcheck disable=SC2174
+  mkdir -p -m 0700 "$cache"
   if [[ -L "$cache" || ! -d "$cache" ]]; then
     echo "blip: refusing lock path $d" >&2
     exit 78
   fi
-  if [[ ! -d "$d" ]]; then
-    mkdir -m 0700 "$d"
-  fi
+  # shellcheck disable=SC2174
+  mkdir -p -m 0700 "$d"
   chmod 0700 "$d" 2>/dev/null || true
   if [[ -L "$d" || ! -d "$d" ]]; then
     echo "blip: refusing lock path $d" >&2
