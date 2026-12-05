@@ -61,24 +61,33 @@ case "$tool" in
   *) echo "blip-shim: unknown tool name '$tool' (install as imsg, imsg-send, or contacts)" >&2; exit 64 ;;
 esac
 
-# Keepalives and ConnectTimeout sit on the base argv so a ControlPersist
-# master inherits them. ConnectTimeout alone does not save a dead mux.
+# Tight keepalives (2/2) and ConnectTimeout sit on the probe argv so a
+# ControlPersist master inherits them. ConnectTimeout alone does not save
+# a dead mux. The long-running `imsg watch` uses gentler 15/4 keepalives
+# and ControlPath=none so it does not die with the mux on a ~6s Wi-Fi blip.
 # With the dedicated key (blip-setup enrolls it as restrict,command=blip-dispatch)
 # the Mac side can ONLY run the bridge tools, so the remote command is bare and
 # the probe is dispatch's "ping". The key gets its own ControlMaster socket:
 # sharing the general key's master would silently bypass the forced command.
 ssh_bin=ssh
 if [[ -r "$key" ]]; then
-  ssh=("$ssh_bin" -i "$key" -o IdentitiesOnly=yes
+  ssh_probe=("$ssh_bin" -i "$key" -o IdentitiesOnly=yes
        -o BatchMode=yes -o ConnectTimeout=5
        -o ServerAliveInterval=2 -o ServerAliveCountMax=2
        -o ControlMaster=auto
        -o "ControlPath=$HOME/.ssh/cm-blip-%r@%h:%p"
        -o ControlPersist=10m)
+  ssh_watch=("$ssh_bin" -i "$key" -o IdentitiesOnly=yes
+       -o BatchMode=yes -o ConnectTimeout=5
+       -o ServerAliveInterval=15 -o ServerAliveCountMax=4
+       -o ControlMaster=no
+       -o ControlPath=none)
   probe="ping"; remote="$tool ${*@Q}"
 else
-  ssh=("$ssh_bin" -o BatchMode=yes -o ConnectTimeout=5
+  ssh_probe=("$ssh_bin" -o BatchMode=yes -o ConnectTimeout=5
        -o ServerAliveInterval=2 -o ServerAliveCountMax=2)
+  ssh_watch=("$ssh_bin" -o BatchMode=yes -o ConnectTimeout=5
+       -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
   probe="true"; remote="PATH=/opt/homebrew/bin:/usr/local/bin:\$PATH $python $remote_bin/$tool ${*@Q}"
 fi
 
@@ -87,7 +96,7 @@ RESULT_TTL=3
 
 control_socket() {
   # -n -G only prints config; it must not touch a mux or allocate a tty.
-  "${ssh[@]}" -n -G -- "$host" 2>/dev/null | awk '/^controlpath /{print $2; exit}'
+  "${ssh_probe[@]}" -n -G -- "$host" 2>/dev/null | awk '/^controlpath /{print $2; exit}'
 }
 
 drop_mux() {
@@ -95,9 +104,13 @@ drop_mux() {
   sock="$(control_socket || true)"
   # Unlink first: a stale unix socket that is not a live master makes
   # `ssh -O exit` fail and would otherwise leave the file behind.
+  # Unlinking before `-O exit` can leave the old master process
+  # orphaned for about 6s until its ServerAliveInterval=2 /
+  # ServerAliveCountMax=2 keepalive kills it. That is harmless:
+  # the path is gone, so new clients create a fresh socket.
   if [[ -n "$sock" && -e "$sock" ]]; then
     rm -f "$sock"
-    timeout -s KILL 1 "${ssh[@]}" -n -O exit -- "$host" >/dev/null 2>&1 || true
+    timeout -s KILL 1 "${ssh_probe[@]}" -n -O exit -- "$host" >/dev/null 2>&1 || true
     rm -f "$sock"
   fi
 }
@@ -108,15 +121,49 @@ offline() {
   exit 69   # EX_UNAVAILABLE (Blip greys out on this code)
 }
 
-lock_dir="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+# Lock and result files live under XDG_RUNTIME_DIR, or $HOME/.cache/blip
+# (mkdir 0700). No /tmp fallback: that path is symlink-unsafe.
+choose_lock_dir() {
+  local d cache
+  if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    d="$XDG_RUNTIME_DIR"
+    if [[ -L "$d" || ! -d "$d" ]]; then
+      echo "blip: refusing XDG_RUNTIME_DIR — not a real directory" >&2
+      exit 78
+    fi
+    printf '%s\n' "$d"
+    return
+  fi
+  cache="${HOME:?}/.cache"
+  d="$cache/blip"
+  if [[ -L "$HOME" || -L "$cache" || -L "$d" ]]; then
+    echo "blip: refusing symlink in lock path $d" >&2
+    exit 78
+  fi
+  if [[ ! -d "$cache" ]]; then
+    mkdir -m 0700 "$cache"
+  fi
+  if [[ -L "$cache" || ! -d "$cache" ]]; then
+    echo "blip: refusing lock path $d" >&2
+    exit 78
+  fi
+  if [[ ! -d "$d" ]]; then
+    mkdir -m 0700 "$d"
+  fi
+  chmod 0700 "$d" 2>/dev/null || true
+  if [[ -L "$d" || ! -d "$d" ]]; then
+    echo "blip: refusing lock path $d" >&2
+    exit 78
+  fi
+  printf '%s\n' "$d"
+}
+
+lock_dir="$(choose_lock_dir)"
 lock_file="$lock_dir/blip-probe.$UID.lock"
 result_file="$lock_dir/blip-probe.$UID.result"
-# exec redirect can fail if the dir is missing; fall back to /tmp.
 if ! exec 9>"$lock_file"; then
-  lock_dir="${TMPDIR:-/tmp}"
-  lock_file="$lock_dir/blip-probe.$UID.lock"
-  result_file="$lock_dir/blip-probe.$UID.result"
-  exec 9>"$lock_file"
+  echo "blip: cannot open probe lock $lock_file" >&2
+  exit 78
 fi
 waited=0
 if ! flock -n 9; then
@@ -150,13 +197,13 @@ if [[ "$waited" -eq 1 ]] && reuse_probe; then
 else
   sock="$(control_socket || true)"
   if [[ -n "$sock" && -S "$sock" ]]; then
-    if ! timeout -s KILL 2 "${ssh[@]}" -n -O check -- "$host" >/dev/null 2>&1; then
+    if ! timeout -s KILL 2 "${ssh_probe[@]}" -n -O check -- "$host" >/dev/null 2>&1; then
       drop_mux
     fi
   fi
 
   set +e
-  err="$(timeout -s KILL "$PROBE_TIMEOUT" "${ssh[@]}" -n -- "$host" "$probe" 2>&1 >/dev/null)"
+  err="$(timeout -s KILL "$PROBE_TIMEOUT" "${ssh_probe[@]}" -n -- "$host" "$probe" 2>&1 >/dev/null)"
   probe_ec=$?
   set -e
   if [[ "$probe_ec" -ne 0 ]]; then
@@ -175,4 +222,7 @@ exec 9>&-
 
 # ${*@Q} quotes each argument for the remote side (dispatch shlex-splits it
 # exactly like a shell): apostrophes, spaces, leading dashes survive intact.
-exec "${ssh[@]}" -- "$host" "$remote"
+if [[ "$tool" == "imsg" && "${1-}" == "watch" ]]; then
+  exec "${ssh_watch[@]}" -- "$host" "$remote"
+fi
+exec "${ssh_probe[@]}" -- "$host" "$remote"
